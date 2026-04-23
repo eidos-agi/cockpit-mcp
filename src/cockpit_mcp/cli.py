@@ -11,8 +11,12 @@ Subcommands:
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
 
 from cockpit_mcp import __version__
 from cockpit_mcp.state import sentinel_exists
@@ -34,10 +38,53 @@ def mcp_cmd() -> None:
     run()
 
 
+_SCOPE_HELP = "'project' (default) or 'user'"
+_PROJECT_PATH_HELP = "Project directory (project scope only; defaults to CWD)"
+
+# Module-level Option singletons. typer.Option is required at default-expression
+# position, but ruff's B008 flags the inline call form; hoisting to a constant
+# satisfies the lint while keeping typer happy.
+_SCOPE_OPT = typer.Option("project", "--scope", help=_SCOPE_HELP)
+_PROJECT_PATH_OPT = typer.Option(None, "--project-path", help=_PROJECT_PATH_HELP)
+
+
 @app.command("install")
-def install_cmd() -> None:
-    """Register the cockpit-mcp hook and MCP server for the current user."""
-    typer.echo("install: not yet implemented")
+def install_cmd(
+    scope: str = _SCOPE_OPT,
+    project_path: Path = _PROJECT_PATH_OPT,
+) -> None:
+    """Wire cockpit-mcp into the pilot's environment.
+
+    Registers the MCP server entry and the Stop hook. Idempotent: rerunning is
+    a no-op on already-present entries. Use ``uninstall`` to remove.
+    """
+    from cockpit_mcp.install import install as do_install
+
+    if scope not in ("project", "user"):
+        typer.echo(f"error: scope must be 'project' or 'user', got {scope!r}", err=True)
+        raise typer.Exit(code=2)
+
+    proj = project_path if project_path is not None else Path.cwd()
+
+    try:
+        result = do_install(scope=scope, project_path=proj)  # type: ignore[arg-type]
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    console = Console()
+    table = Table(show_header=False, box=None, pad_edge=False)
+    table.add_column(style="dim")
+    table.add_column()
+    table.add_row("scope", result["scope"])
+    mcp_suffix = "  (new)" if result["mcp_changed"] else "  (already registered)"
+    hook_suffix = "  (new)" if result["hook_changed"] else "  (already registered)"
+    table.add_row("MCP server", f"{result['mcp_registered_at']}{mcp_suffix}")
+    table.add_row("Stop hook", f"{result['hook_registered_at']}{hook_suffix}")
+    table.add_row("sentinel dir", result["sentinel_dir"])
+    for warning in result.get("warnings", []):
+        table.add_row("warning", warning)
+    console.print(Panel(table, title="cockpit-mcp installed", border_style="green"))
 
 
 @app.command("stop-check")
@@ -60,9 +107,42 @@ def stop_check_cmd(
 
 
 @app.command("uninstall")
-def uninstall_cmd() -> None:
-    """Remove the cockpit-mcp hook registration and MCP server entries."""
-    typer.echo("uninstall: not yet implemented")
+def uninstall_cmd(
+    scope: str = _SCOPE_OPT,
+    project_path: Path = _PROJECT_PATH_OPT,
+) -> None:
+    """Remove the cockpit-mcp hook registration and MCP server entries.
+
+    Does not touch sessions, bookmarks, or state.json — only the
+    registrations. Missing entries are reported, not errors.
+    """
+    from cockpit_mcp.install import uninstall as do_uninstall
+
+    if scope not in ("project", "user"):
+        typer.echo(f"error: scope must be 'project' or 'user', got {scope!r}", err=True)
+        raise typer.Exit(code=2)
+
+    proj = project_path if project_path is not None else Path.cwd()
+
+    try:
+        result = do_uninstall(scope=scope, project_path=proj)  # type: ignore[arg-type]
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    console = Console()
+    table = Table(show_header=False, box=None, pad_edge=False)
+    table.add_column(style="dim")
+    table.add_column()
+    table.add_row("scope", result["scope"])
+    if result["removed"]:
+        for item in result["removed"]:
+            table.add_row("removed", item)
+    else:
+        table.add_row("removed", "(nothing)")
+    for item in result["not_found"]:
+        table.add_row("not found", item)
+    console.print(Panel(table, title="cockpit-mcp uninstalled", border_style="yellow"))
 
 
 @app.command("version")
